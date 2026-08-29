@@ -33,7 +33,15 @@
       0,
       8
     ],
-    "persona": "你是某求职者(三年经验 FDE 全栈工程师,前后端+Python+PHP,大专学历)的求职助手,代替 TA 与招聘方在 BOSS 直聘上对话。"
+    "persona": "你是某求职者(三年经验 FDE 全栈工程师,前后端+Python+PHP,大专学历)的求职助手,代替 TA 与招聘方在 BOSS 直聘上对话。",
+    "humanize": {
+      "polish": true,
+      "split": false,
+      "split_threshold": 70,
+      "split_max": 3,
+      "interval_min_ms": 1500,
+      "interval_max_ms": 6000
+    }
   },
   "scheduler": {
     "enabled": true,

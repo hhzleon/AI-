@@ -33,6 +33,10 @@ const DEFAULTS = {
     max_action_delay_sec: 25,
     quiet_hours: [0, 8],     // 夜间静默时段(小时),不打扰 HR
     persona: '你是某求职者(三年经验 FDE 全栈工程师,前后端+Python+PHP,大专学历)的求职助手,代替 TA 与招聘方在 BOSS 直聘上对话。',
+    humanize: {
+      polish: true, split: false, split_threshold: 70, split_max: 3,
+      interval_min_ms: 1500, interval_max_ms: 6000,
+    },
   },
   scheduler: {
     enabled: false,          // 定时自动采集开关(面板可开)
@@ -114,6 +118,16 @@ export function validateConfig(raw = {}) {
     persona: str(raw.agent?.persona, DEFAULTS.agent.persona),
   };
   if (cfg.agent.max_action_delay_sec < cfg.agent.min_action_delay_sec) cfg.agent.max_action_delay_sec = cfg.agent.min_action_delay_sec;
+  // 拟真交互模块(见 design-humanize.md):必须显式解析,否则 nested humanize 会被丢弃
+  cfg.agent.humanize = {
+    polish: bool(raw.agent?.humanize?.polish, DEFAULTS.agent.humanize.polish),
+    split: bool(raw.agent?.humanize?.split, DEFAULTS.agent.humanize.split),
+    split_threshold: num(raw.agent?.humanize?.split_threshold, DEFAULTS.agent.humanize.split_threshold, 0, 500),
+    split_max: num(raw.agent?.humanize?.split_max, DEFAULTS.agent.humanize.split_max, 2, 8),
+    interval_min_ms: num(raw.agent?.humanize?.interval_min_ms, DEFAULTS.agent.humanize.interval_min_ms, 1500, 30000),
+    interval_max_ms: num(raw.agent?.humanize?.interval_max_ms, DEFAULTS.agent.humanize.interval_max_ms, 1500, 60000),
+  };
+  if (cfg.agent.humanize.interval_max_ms < cfg.agent.humanize.interval_min_ms) cfg.agent.humanize.interval_max_ms = cfg.agent.humanize.interval_min_ms;
 
   cfg.scheduler = {
     enabled: bool(raw.scheduler?.enabled, DEFAULTS.scheduler.enabled),

@@ -472,6 +472,14 @@ function buildConfigPatch(b) {
       quiet_hours: qh,
       persona: String(b.agent?.persona || '').trim(),
       interval_sec: num(b.agent?.interval_sec, '监听间隔', 10, 3600),
+      humanize: {
+        polish: !!b.agent?.humanize?.polish,
+        split: !!b.agent?.humanize?.split,
+        split_threshold: num(b.agent?.humanize?.split_threshold, '拆分长度阈值', 0, 500),
+        split_max: num(b.agent?.humanize?.split_max, '最大拆分条数', 2, 8),
+        interval_min_ms: num(b.agent?.humanize?.interval_min_ms, '发送间隔下限ms', 1500, 30000),
+        interval_max_ms: num(b.agent?.humanize?.interval_max_ms, '发送间隔上限ms', 1500, 60000),
+      },
     },
     scheduler: { collect_interval_min: num(b.scheduler?.collect_interval_min, '采集间隔', 5, 1440) },
     auto_apply: { min_score: num(b.auto_apply?.min_score, '自动投递阈值', 0, 100) },
@@ -501,7 +509,7 @@ async function generatePersona(cfg, profile, dyn, subj) {
   const skills = Object.keys(profile.skills || {}).slice(0, 8).join(', ');
   const material = `
 # 客观信息(来自简历)
-- 称呼/姓名: ${profile.name || '匿名'}
+- 身份: 求职者(姓名不随附,避免真实姓名外发第三方 LLM)
 - 年限: ${profile.years_experience || '未知'}年, 学历: ${profile.education || '未知'}
 - 主要技能: ${skills || '未知'}
 - 偏好岗位: ${(profile.preferred_roles || []).join('、') || '未知'}
@@ -539,6 +547,13 @@ const server = createServer(async (req, res) => {
   const path = url.pathname;
 
   try {
+    // S2 安全:本机面板——拒绝非本机 Origin 的写操作 + 非 JSON body(防 text/plain CSRF 触发真实投递/发消息)
+    if (req.method === 'POST') {
+      const origin = req.headers['origin'];
+      if (origin && !origin.includes(`localhost:${PORT}`) && !origin.includes('127.0.0.1')) { json(res, 403, { error: '跨源请求被拒绝' }); return; }
+      const cl = Number(req.headers['content-length'] || 0);
+      if (cl > 0 && !/application\/json/i.test(req.headers['content-type'] || '')) { json(res, 400, { error: '仅接受 application/json' }); return; }
+    }
     // 静态页
     if (path === '/' || path === '/index.html') {
       const f = resolve(WEB_DIR, 'index.html');
@@ -626,6 +641,7 @@ const server = createServer(async (req, res) => {
             quiet_hours: cfg.agent.quiet_hours,
             persona: cfg.agent.persona,
             interval_sec: cfg.agent.interval_sec,
+            humanize: cfg.agent.humanize,
           },
           scheduler: { collect_interval_min: cfg.scheduler.collect_interval_min },
           auto_apply: { min_score: cfg.auto_apply.min_score },

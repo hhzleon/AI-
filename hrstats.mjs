@@ -143,7 +143,7 @@ async function scanAll(cdp, limit, dryRun, now) {
 
     if (!dryRun && company) {
       upsertHrStat({
-        boss_key: company, company, contact: s.name || null,
+        boss_key: company + (s.name ? '·' + s.name : ''), company, contact: s.name || null,
         reply_count: hadReply ? 1 : 0,
         avg_reply_sec: delaySec,
         add_reply: hadReply,

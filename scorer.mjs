@@ -262,6 +262,14 @@ export function computeTotal(match, active, cfg) {
 }
 
 // ---------- LLM 简历对比评分(详细对比 JD ↔ 完整简历) ----------
+// S1 隐私:简历文本发外发 LLM 前脱敏(去邮箱/手机/证件号,避免真实联系方式外流)
+function sanitizeResume(t) {
+  return String(t || '')
+    .replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, '[邮箱]')
+    .replace(/1[3-9]\d{9}/g, '[手机]')
+    .replace(/\d{17}[\dXx]/g, '[证件]');
+}
+
 export async function llmScore(job, profile, cfg) {
   const llm = cfg.llm || {};
   if (!llm.enabled || !llm.api_key) return null;
@@ -285,7 +293,7 @@ export async function llmScore(job, profile, cfg) {
   "strengths": ["AI Agent 项目经验", "网络安全背景"],
   "gaps": ["学历为大专,部分岗位要求本科"]
 }`;
-  const resumeText = profile.resume_text || `姓名:${profile.name}\n年限:${profile.years_experience}年\n学历:${profile.education}\n技能:${JSON.stringify(profile.skills)}`;
+  const resumeText = sanitizeResume(profile.resume_text) || `年限:${profile.years_experience}年\n学历:${profile.education}\n技能:${JSON.stringify(profile.skills)}`;
   const user = `# 岗位 JD\n${job.title}\n${job.salary || ''}\n${cleanJd(job.jd || job.title).slice(0, 3000)}\n\n# 求职者完整简历\n${resumeText.slice(0, 4000)}`;
   try {
     const res = await fetch(`${llm.base_url.replace(/\/$/, '')}/chat/completions`, {

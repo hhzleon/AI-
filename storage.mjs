@@ -18,6 +18,7 @@ export function openDb(p = 'data/apply.db') {
     db = new DatabaseSync(full);
   }
   db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA busy_timeout = 5000;'); // server/agent/dispatcher 三方并发写,防 SQLITE_BUSY 直接抛出
   initTables();
   return db;
 }

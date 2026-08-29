@@ -396,6 +396,17 @@
           <label>人设（persona）</label>
           <button class="ghost" style="font-size:12px;margin:2px 0 4px" onclick="openPersonaGen()">✨ AI 生成人设</button>
           <textarea id="cfgPersona" rows="2"></textarea>
+          <div style="margin-top:4px">
+            <label style="font-size:12px;color:var(--muted);font-weight:600">拟真交互（humanize）</label>
+            <label class="check-row" style="font-size:13px;color:var(--text)"><input type="checkbox" id="cfgHumanPolish" style="width:auto"> 高危话题 AI 转写润色</label>
+            <label class="check-row" style="font-size:13px;color:var(--text)"><input type="checkbox" id="cfgHumanSplit" style="width:auto"> 拟真拆分（逐条发送）</label>
+            <div style="display:flex;gap:8px;margin-top:4px;flex-wrap:wrap">
+              <label style="font-size:12px;color:var(--muted)">拆分阈值 <input type="number" id="cfgHumanThreshold" min="0" max="500" style="width:70px"></label>
+              <label style="font-size:12px;color:var(--muted)">最多条数 <input type="number" id="cfgHumanMax" min="2" max="8" style="width:70px"></label>
+              <label style="font-size:12px;color:var(--muted)">间隔ms <input type="number" id="cfgHumanMinMs" min="1500" max="30000" style="width:90px"></label>
+              <label style="font-size:12px;color:var(--muted)">上限 <input type="number" id="cfgHumanMaxMs" min="1500" max="60000" style="width:90px"></label>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -786,6 +797,13 @@ async function loadConfigPage() {
     $('#cfgQuietEnd').value = qh[1];
     $('#cfgInterval').value = c.agent?.interval_sec ?? 90;
     $('#cfgPersona').value = c.agent?.persona || '';
+    const hz = c.agent?.humanize || {};
+    $('#cfgHumanPolish').checked = !!hz.polish;
+    $('#cfgHumanSplit').checked = !!hz.split;
+    $('#cfgHumanThreshold').value = hz.split_threshold ?? 70;
+    $('#cfgHumanMax').value = hz.split_max ?? 3;
+    $('#cfgHumanMinMs').value = hz.interval_min_ms ?? 1500;
+    $('#cfgHumanMaxMs').value = hz.interval_max_ms ?? 6000;
     $('#cfgCollectInterval').value = c.scheduler?.collect_interval_min ?? 60;
     $('#cfgAutoApplyMin').value = c.auto_apply?.min_score ?? 70;
   } catch (e) { alert('加载配置失败: ' + e.message); }
@@ -804,7 +822,7 @@ async function saveConfigPage() {
     daily_limit: Number($('#cfgDailyLimit').value),
     greeting_message: $('#cfgGreeting').value,
     llm: { enabled: $('#cfgLlmEnabled').checked, api_key: $('#cfgApiKey').value.trim(), base_url: $('#cfgBaseUrl').value.trim(), model: $('#cfgModel').value.trim() },
-    agent: { quiet_hours: [qs, qe], persona: $('#cfgPersona').value, interval_sec: Number($('#cfgInterval').value) },
+    agent: { quiet_hours: [qs, qe], persona: $('#cfgPersona').value, interval_sec: Number($('#cfgInterval').value), humanize: { polish: $('#cfgHumanPolish').checked, split: $('#cfgHumanSplit').checked, split_threshold: Number($('#cfgHumanThreshold').value), split_max: Number($('#cfgHumanMax').value), interval_min_ms: Number($('#cfgHumanMinMs').value), interval_max_ms: Number($('#cfgHumanMaxMs').value) } },
     scheduler: { collect_interval_min: Number($('#cfgCollectInterval').value) },
     auto_apply: { min_score: Number($('#cfgAutoApplyMin').value) },
   };

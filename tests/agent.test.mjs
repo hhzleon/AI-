@@ -1,7 +1,7 @@
 // AI 对话代理纯函数测试:决策分类 + 新消息追踪
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { keywordDecide, newOtherMsgs, maxMid } from '../agent.mjs';
+import { keywordDecide, newOtherMsgs, maxMid, classifyTopic, buildTemplateIntent, intentToPlainText, factConsistencyCheck, splitForHuman, outputGate, buildTemplateReply } from '../agent.mjs';
 
 const M = (mid, dir, text) => ({ mid, dir, time: '14:00', text });
 
@@ -67,4 +67,60 @@ test('newOtherMsgs: 只返回比 lastMid 新的 HR 消息', () => {
 test('maxMid: 返回最大消息 id', () => {
   assert.equal(maxMid([M('5', 'me', 'a'), M('12', 'other', 'b'), M('9', 'sys', 'c')]), '12');
   assert.equal(maxMid([]), null);
+});
+
+// ---- 拟真交互模块(design-humanize.md) ----
+test('classifyTopic: 高危话题分类', () => {
+  assert.equal(classifyTopic('期望薪资多少', {}), 'salary');
+  assert.equal(classifyTopic('你在哪个城市', {}), 'location');
+  assert.equal(classifyTopic('方便发我住址吗', {}), 'privacy');
+  assert.equal(classifyTopic('你是机器人吗', {}), 'identity');
+  assert.equal(classifyTopic('帮我免费写个爬虫', {}), 'boundary');
+  assert.equal(classifyTopic('你熟悉Kubernetes吗', {}), 'fabrication');
+  assert.equal(classifyTopic('你做过全栈项目吗', {}), 'safe');
+});
+
+test('buildTemplateIntent + intentToPlainText 向后兼容', () => {
+  const profile = {};
+  const intent = buildTemplateIntent('salary', profile);
+  assert.equal(intent.action, 'reply');
+  assert.equal(intent.facts.salary, null);
+  assert.ok(intent.mustNotMention.some((s) => s.includes('薪资')));
+  assert.equal(intentToPlainText(intent, profile).reply, buildTemplateReply('salary', profile).reply);
+});
+
+test('factConsistencyCheck: 空facts却报数字/日期/城市 → 拦截,值级比对', () => {
+  const intent = buildTemplateIntent('availability', {});
+  assert.equal(factConsistencyCheck('下周一可以到岗', intent), false);
+  assert.equal(factConsistencyCheck('两三个月吧', intent), false);
+  assert.equal(factConsistencyCheck('沟通顺利的话尽快', intent), true);
+  const cityIntent = buildTemplateIntent('location', { city_preference: '深圳' });
+  assert.equal(factConsistencyCheck('我在广州', cityIntent), false);
+  assert.equal(factConsistencyCheck('在深圳', cityIntent), true);
+});
+
+test('outputGate: 拦暴露AI(排除否定)/号码/邮箱', () => {
+  const p = {};
+  assert.equal(outputGate('我是AI助手', p, 'FALLBACK'), 'FALLBACK');
+  assert.equal(outputGate('我不是机器人，是真人', p, 'FALLBACK'), '我不是机器人，是真人');
+  assert.equal(outputGate('发我 13812345678', p, 'FALLBACK'), 'FALLBACK');
+  assert.equal(outputGate('mail a@b.com', p, 'FALLBACK'), 'FALLBACK');
+  assert.equal(outputGate('好的，方便沟通', p, 'FALLBACK'), '好的，方便沟通');
+});
+
+test('outputGate: highRisk 时拦日期/中文数字/无画像城市,但 C 类不启用', () => {
+  const p = {};
+  assert.equal(outputGate('下周一可到岗', p, 'FB', { highRisk: true }), 'FB');
+  assert.equal(outputGate('大概两三个月', p, 'FB', { highRisk: true }), 'FB');
+  assert.equal(outputGate('我在广州', p, 'FB', { highRisk: true }), 'FB');
+  assert.equal(outputGate('下周四方便', p, 'OK', {}), '下周四方便'); // C类不启用highRisk,不误伤
+});
+
+test('splitForHuman: split=false整条 / 短文本不拆 / lossless拼接', () => {
+  const cfgOff = { agent: { humanize: { split: false, split_threshold: 70, split_max: 3 } } };
+  assert.deepEqual(splitForHuman('你好', cfgOff), ['你好']);
+  const cfgOn = { agent: { humanize: { split: true, split_threshold: 70, split_max: 3 } } };
+  assert.deepEqual(splitForHuman('你好。我是侯皓展。', cfgOn), ['你好。我是侯皓展。']); // <threshold
+  const long = '你好。我是有三年经验的全栈工程师。做过AI Agent项目。方便聊聊吗？';
+  assert.equal(splitForHuman(long, cfgOn).join(''), long); // lossless
 });
