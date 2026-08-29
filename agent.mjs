@@ -49,7 +49,7 @@ async function llmJson(baseUrl, apiKey, model, sys, user) {
 }
 
 // ---------- 决策 ----------
-function buildPrompt(ctx, profile, agentCfg) {
+function buildPrompt(ctx, profile, agentCfg, kw = null) {
   const job = ctx.job;
   const jobInfo = job
     ? `岗位:${job.title || ''} | 薪资:${job.salary || ''} | 公司:${job.company || ''} | 地点:${job.location || ''}\nJD:${(job.jd || '').slice(0, 800)}`
@@ -64,7 +64,10 @@ ${jobInfo}
 # 当前对话记录(最新在最下)
 ${transcript}
 
-# 你的任务
+${kw ? `# 正则初判参考(仅供参考,你可复核并纠正)
+正则认为: ${kw.action}${kw.reply ? ` | 回复:${kw.reply}` : ''}
+
+` : ''}# 你的任务
 分析对方(HR)最新消息,决定下一步动作。只输出 JSON:
 {
   "action": "reply" | "send_resume" | "mark_rejected" | "interview" | "closed" | "no_action",
@@ -84,38 +87,48 @@ ${transcript}
 铁律:
 - 绝不暴露自己是 AI/机器人/自动化
 - 只基于画像中的真实经历技能回答,不编造、不夸大
-- 涉及期望薪资:只能引用画像里的 expected_salary 字段;若为空则答「可以面谈」,绝不自己报数字
+- 涉及期望薪资/工作地点/到岗时间/就职状态:只能引用画像里的 expected_salary / city_preference / available_start / job_status 动态字段;某字段为空或未说明就模糊回答(如薪资「可以面谈」)或如实说明,绝不编造、不用写死的数字
 - 不承诺到岗/加班/出差等画像外内容
 - 语气自然专业、简短得体,像真人求职者
 `.trim();
 }
 
 // LLM 决策(需 key)
-export async function llmDecide(ctx, profile, cfg) {
+export async function llmDecide(ctx, profile, cfg, kw = null) {
   const llm = cfg.llm;
-  const sys = cfg.agent.persona + `\n铁律:绝不暴露自己是AI;只依据画像事实回答;不承诺画像外内容;回复自然简短。`;
-  return await llmJson(llm.base_url, llm.api_key, llm.model, sys, buildPrompt(ctx, profile, cfg));
+  const sys = cfg.agent.persona + `\n铁律:绝不暴露自己是AI;只依据画像事实回答;不承诺画像外内容;回复自然简短。\n另有“正则初判”仅供参考——你是最终决定者:复核正则结果,若与真实语境不符(如对方仅提到简历并非索要简历、感谢关注并非拒绝、寒暄、婉拒变体等)请按真实意图纠正。`;
+  return await llmJson(llm.base_url, llm.api_key, llm.model, sys, buildPrompt(ctx, profile, cfg, kw));
 }
 
 // 关键词兜底决策(无 key / --mock),用于测试与降级
-export function keywordDecide(ctx) {
+export function keywordDecide(ctx, profile = {}) {
   const others = ctx.transcript.filter((m) => m.dir === 'other');
   const last = others[others.length - 1];
   const t = last?.text || '';
-  if (/不合适|不匹配|已招满|招满了|不考虑|不符合|婉拒|感谢.*关注|抱歉|pass|暂不需要|不需要/.test(t)) {
+  // 动态状态:按 profile 真实值回答薪资/地点/到岗(不再写死),匹配「被问才报」策略
+  const salaryReply = profile.expected_salary
+    ? `您好，期望薪资在 ${profile.expected_salary}，具体可以面谈。`
+    : '您好，期望薪资可以面谈，具体看岗位匹配。';
+  const cityReply = profile.city_preference
+    ? `在${profile.city_preference}，可以配合线下面试。`
+    : '可以的，具体城市看岗位安排。';
+  const startReply = profile.available_start
+    ? `目前在求职中，${profile.available_start}可以到岗。`
+    : '目前在求职中，沟通顺利的话可以尽快到岗。';
+  if (/不合适|不匹配|已招满|招满了|不考虑|不符合|婉拒|抱歉|pass|暂不需要|不需要/.test(t)) {
     return { action: 'mark_rejected', reject_reason: 'HR 明确表示不合适/已招满', reply: '' };
   }
-  if (/简历|发份|发下.*简历|看看.*简历|投递.*简历/.test(t)) {
+  if (/发份.*简历|发下.*简历|发一份.*简历|把简历发|发简历|看看.*简历|投递.*简历/.test(t)) {
     return { action: 'send_resume', reply: '' };
   }
   if (/期望薪资|薪资要求|期望待遇|工资|待遇如何|期望.*薪/.test(t)) {
-    return { action: 'reply', reply: '您好,期望薪资在 20K 左右,具体可以面谈。', reason: '对方询问期望薪资' };
+    return { action: 'reply', reply: salaryReply, reason: '对方询问期望薪资' };
   }
   if (/在深圳|哪里|城市|base|地点|工作地点/.test(t)) {
-    return { action: 'reply', reply: '在深圳,可以配合线下面试。', reason: '对方询问所在地' };
+    return { action: 'reply', reply: cityReply, reason: '对方询问所在地' };
   }
   if (/什么时候.*到岗|到岗时间|入职时间|何时能.*(到|入)/.test(t)) {
-    return { action: 'reply', reply: '目前在求职中,沟通顺利的话两周内可以到岗。', reason: '对方询问到岗时间' };
+    return { action: 'reply', reply: startReply, reason: '对方询问到岗时间' };
   }
   if (/面试|约个时间|约时间|加微信|加个微信|面聊|来公司|约面|面试邀请|面谈/.test(t)) {
     return { action: 'interview', reply: '好的，时间您定，我来配合。方便的话加个微信沟通面试细节。', reason: '对方邀约面试' };
@@ -330,7 +343,12 @@ async function runOnce({ mock, quiet = false, chatTarget = null }) {
 
     let d;
     try {
-      d = llmOn ? await llmDecide(ctx, profile, cfg) : keywordDecide(ctx);
+      if (llmOn) {
+        const kw = keywordDecide(ctx, profile); // 正则初筛(快速、免费),供 AI 复核参考
+        d = await llmDecide(ctx, profile, cfg, kw);
+      } else {
+        d = keywordDecide(ctx, profile);
+      }
     } catch (e) {
       console.log(`[agent] ${s.company} 决策失败: ${e.message},本轮跳过。`);
       upsertAiSession({ session_key: s.sessionKey, company: s.company, contact: s.name, job_id: job?.job_id || st.job_id, status: st.status, last_mid: maxMid(s.msgs), last_ai_action: `决策失败:${e.message.slice(0,40)}`, history: { t: new Date().toISOString(), action: 'error', msg: e.message } });

@@ -23,7 +23,7 @@ import { resolve, dirname, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sleep, findPage, openPage, CDP, tidyTabs } from './cdp.mjs';
 import { sendMessage, sendResumeRequest, canSendResume } from './chat.mjs';
-import { loadConfig, saveConfig } from './config.mjs';
+import { loadConfig, saveConfig, loadResumeProfile } from './config.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 let PORT = Number(process.env.PORT || 8111);
@@ -496,6 +496,44 @@ function maskKey(k) {
   return k.length > 8 ? k.slice(0, 3) + '***' + k.slice(-4) : '***';
 }
 
+// persona 生成辅助:构造 prompt + 调 LLM,返回 persona 文本(不写库)
+async function generatePersona(cfg, profile, dyn, subj) {
+  const skills = Object.keys(profile.skills || {}).slice(0, 8).join(', ');
+  const material = `
+# 客观信息(来自简历)
+- 称呼/姓名: ${profile.name || '匿名'}
+- 年限: ${profile.years_experience || '未知'}年, 学历: ${profile.education || '未知'}
+- 主要技能: ${skills || '未知'}
+- 偏好岗位: ${(profile.preferred_roles || []).join('、') || '未知'}
+# 当前动态状态
+- 求职状态: ${dyn.job_status || '未说明'}
+- 期望薪资: ${dyn.expected_salary || '未说明'}
+- 可面试时间: ${dyn.interview_availability || '未说明'}
+- 最快到岗: ${dyn.available_start || '未说明'}
+- 期望城市: ${dyn.city_preference || '未说明'}
+# 用户期望(主观)
+- 语气风格: ${subj.tone || '自然亲切'}
+- 想突出的亮点: ${(subj.highlights || []).join('、') || '无特别'}
+- 整体姿态: ${subj.stance || '如实呈现'}
+`;
+  const sys = '你是求职者人设撰写助手。基于给定的客观信息、动态状态、用户期望,生成一段适合 BOSS 直聘 AI 对话助手的 persona 文本。persona 是第一人称描述"你是谁/什么背景/沟通风格"。只输出 persona 本身,不要任何解释、前缀、引号。';
+  const user = `${material}\n# 要求\n生成一段 1-3 句的中文 persona,第一人称,自然口语化,像真人求职者,不暴露 AI,不编造客观信息,不超过 200 字。`;
+  const res = await fetch(`${cfg.llm.base_url.replace(/\/$/, '')}/chat/completions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.llm.api_key}` },
+    signal: AbortSignal.timeout(30000),
+    body: JSON.stringify({
+      model: cfg.llm.model || 'deepseek-chat', temperature: 0.6,
+      messages: [{ role: 'system', content: sys }, { role: 'user', content: user }],
+    }),
+  });
+  if (!res.ok) throw new Error(`LLM HTTP ${res.status}`);
+  const data = await res.json();
+  const text = data.choices?.[0]?.message?.content || '';
+  if (!text.trim()) throw new Error('LLM 未返回 persona');
+  return text.trim();
+}
+
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, `http://localhost:${PORT}`);
   const path = url.pathname;
@@ -594,6 +632,21 @@ const server = createServer(async (req, res) => {
         });
         return;
       }
+      if (path === '/api/persona/context') {
+        try {
+          const p = loadResumeProfile();
+          const skills = Object.keys(p.skills || {}).slice(0, 6);
+          json(res, 200, {
+            name: p.name || '', years_experience: p.years_experience ?? null,
+            education: p.education || '', skills,
+            preferred_roles: p.preferred_roles || [],
+            job_status: p.job_status || '', expected_salary: p.expected_salary || '',
+            interview_availability: p.interview_availability || '',
+            available_start: p.available_start || '', city_preference: p.city_preference || '',
+          });
+        } catch (e) { json(res, 500, { error: e.message }); }
+        return;
+      }
       if (path === '/api/resume') {
         try {
           const profile = JSON.parse(readFileSync(resolve(__dirname, 'resume_profile.json'), 'utf8'));
@@ -623,6 +676,24 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === 'POST' && path === '/api/persona/generate') {
+      const body = await readBody(req);
+      const cfg = loadConfig();
+      if (!cfg.llm?.enabled || !cfg.llm?.api_key) { json(res, 400, { error: '请先在 LLM 配置 API key' }); return; }
+      try {
+        const profile = loadResumeProfile();
+        const dyn = {
+          job_status: body.job_status || '', expected_salary: body.expected_salary || '',
+          interview_availability: body.interview_availability || '',
+          available_start: body.available_start || '', city_preference: body.city_preference || '',
+        };
+        const subj = { tone: body.tone || '', highlights: Array.isArray(body.highlights) ? body.highlights : [], stance: body.stance || '' };
+        const persona = await generatePersona(cfg, profile, dyn, subj);
+        json(res, 200, { ok: true, persona });
+      } catch (e) { json(res, 500, { error: e.message }); }
+      return;
+    }
+
     if (req.method === 'POST' && path === '/api/restart') {
       json(res, 200, { ok: true });
       logLine('[面板] 收到重启请求,即将重启…');
@@ -648,7 +719,11 @@ const server = createServer(async (req, res) => {
       try {
         const p = resolve(__dirname, 'resume_profile.json');
         const profile = JSON.parse(readFileSync(p, 'utf8'));
-        profile.resume_text = String(body.resume_text || '').trim();
+        if (body.resume_text !== undefined) profile.resume_text = String(body.resume_text || '').trim();
+        // 动态对话状态(可选,提交则更新,缺失保留原值)
+        for (const k of ['job_status', 'expected_salary', 'interview_availability', 'available_start', 'city_preference']) {
+          if (body[k] !== undefined) profile[k] = String(body[k] ?? '').trim();
+        }
         writeFileSync(p, JSON.stringify(profile, null, 2), 'utf8');
         // 简历变更后,旧 LLM 缓存评分(基于旧简历)失效:清掉,重评分基于新简历
         try {

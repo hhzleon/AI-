@@ -394,6 +394,7 @@
         </div>
         <div class="field full">
           <label>人设（persona）</label>
+          <button class="ghost" style="font-size:12px;margin:2px 0 4px" onclick="openPersonaGen()">✨ AI 生成人设</button>
           <textarea id="cfgPersona" rows="2"></textarea>
         </div>
       </div>
@@ -414,6 +415,76 @@
     </div>
   </section>
 </main>
+
+<!-- 人设生成弹窗 -->
+<div class="modal-bg" id="personaGenModal">
+  <div class="modal" style="max-width:640px;width:92%">
+    <h3>✨ AI 生成人设</h3>
+    <div class="desc" id="pgSummary"></div>
+    <div class="group" style="margin-bottom:12px">
+      <div class="group-title">① 动态状态（保存进简历画像，AI 按真实值回答）</div>
+      <div class="config-grid">
+        <div class="field">
+          <label>当前求职状态</label>
+          <select id="pgStatus">
+            <option value="">未选择</option>
+            <option value="就职中">就职中</option>
+            <option value="未就职">未就职</option>
+            <option value="离职交接中">离职交接中</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>理想薪资</label>
+          <input type="text" id="pgSalary" placeholder="如 20K-25K">
+        </div>
+        <div class="field">
+          <label>可面试时间/方式</label>
+          <input type="text" id="pgInterview" placeholder="如 随时可面，可线上">
+        </div>
+        <div class="field">
+          <label>最快到岗</label>
+          <input type="text" id="pgStart" placeholder="如 随时 / 2 周后">
+        </div>
+        <div class="field full">
+          <label>期望城市</label>
+          <input type="text" id="pgCity" placeholder="如 深圳">
+        </div>
+      </div>
+    </div>
+    <div class="group" style="margin-bottom:12px">
+      <div class="group-title">② 人设偏好（生成 persona）</div>
+      <div class="config-grid">
+        <div class="field">
+          <label>语气风格</label>
+          <select id="pgTone">
+            <option value="">默认</option>
+            <option value="专业稳重">专业稳重</option>
+            <option value="亲和热情">亲和热情</option>
+            <option value="诚恳朴实">诚恳朴实</option>
+            <option value="干练自信">干练自信</option>
+          </select>
+        </div>
+        <div class="field full">
+          <label>想突出的亮点（1-3 个，逗号分隔）</label>
+          <input type="text" id="pgHighlights" placeholder="如 三年全栈, AI Agent 项目, 护网经验">
+        </div>
+        <div class="field full">
+          <label>整体姿态</label>
+          <input type="text" id="pgStance" placeholder="如 诚恳务实，突出落地能力">
+        </div>
+      </div>
+    </div>
+    <div class="group" id="pgResultWrap" style="display:none;margin-bottom:12px">
+      <div class="group-title">生成结果（可修改）</div>
+      <textarea id="pgResult" rows="3" style="width:100%"></textarea>
+    </div>
+    <div class="btns">
+      <button class="ghost" onclick="closePersonaGen()">取消</button>
+      <button class="primary" id="pgGenBtn" onclick="askGeneratePersona()">生成人设</button>
+      <button class="ghost" id="pgFillBtn" style="display:none" onclick="fillPersona()">确认填入</button>
+    </div>
+  </div>
+</div>
 
 <!-- LLM 简历对比详情:左=岗位原始需求,右=对比结果 -->
 <div class="modal-bg" id="llmModal">
@@ -749,6 +820,63 @@ async function restartPanel() {
   const c = $('#console');
   if (c) c.innerHTML = '<span class="t">#</span> 面板重启中，约 2-3 秒后自动刷新…';
   setTimeout(() => location.reload(), 2500);
+}
+
+/* ---------- AI 生成人设 ---------- */
+async function openPersonaGen() {
+  try {
+    const c = await (await fetch('/api/persona/context')).json();
+    $('#pgSummary').textContent =
+      `将基于你的简历 + 下方答案生成。你当前画像：${c.name || '某求职者'} · ${c.years_experience ?? '?'}年 · ${c.education || '?'} · 技能 ${(c.skills || []).slice(0, 4).join('/')}`;
+    $('#pgStatus').value = c.job_status || '';
+    $('#pgSalary').value = c.expected_salary || '';
+    $('#pgInterview').value = c.interview_availability || '';
+    $('#pgStart').value = c.available_start || '';
+    $('#pgCity').value = c.city_preference || '';
+  } catch (e) { $('#pgSummary').textContent = '（读取简历信息失败：' + e.message + '）'; }
+  $('#pgResult').value = '';
+  $('#pgResultWrap').style.display = 'none';
+  $('#pgFillBtn').style.display = 'none';
+  $('#pgGenBtn').style.display = 'inline-block';
+  $('#personaGenModal').classList.add('show');
+}
+function closePersonaGen() { $('#personaGenModal').classList.remove('show'); }
+async function askGeneratePersona() {
+  const highlights = $('#pgHighlights').value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+  const body = {
+    tone: $('#pgTone').value, highlights, stance: $('#pgStance').value,
+    job_status: $('#pgStatus').value, expected_salary: $('#pgSalary').value,
+    interview_availability: $('#pgInterview').value, available_start: $('#pgStart').value,
+    city_preference: $('#pgCity').value,
+  };
+  const btn = $('#pgGenBtn');
+  btn.disabled = true; btn.textContent = '生成中…';
+  try {
+    const r = await (await fetch('/api/persona/generate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json();
+    if (r.error) { alert(r.error); return; }
+    $('#pgResult').value = r.persona;
+    $('#pgResultWrap').style.display = 'block';
+    $('#pgFillBtn').style.display = 'inline-block';
+  } catch (e) { alert('生成失败：' + e.message); }
+  finally { btn.disabled = false; btn.textContent = '生成人设'; }
+}
+async function fillPersona() {
+  const persona = $('#pgResult').value.trim();
+  if (!persona) { alert('尚未生成或结果为空'); return; }
+  // ① 动态状态写回 resume_profile.json
+  const dispo = {
+    job_status: $('#pgStatus').value, expected_salary: $('#pgSalary').value,
+    interview_availability: $('#pgInterview').value, available_start: $('#pgStart').value,
+    city_preference: $('#pgCity').value,
+  };
+  try {
+    const r = await (await fetch('/api/resume', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(dispo) })).json();
+    if (r.error) { alert('动态状态保存失败：' + r.error); return; }
+  } catch (e) { alert('动态状态保存失败：' + e.message); return; }
+  // ② 人设回填到参数配置页人设框
+  $('#cfgPersona').value = persona;
+  closePersonaGen();
+  alert('已填入人设框，动态状态亦已保存到简历画像。记得点右下角「保存配置」生效。');
 }
 
 /* ---------- AI 助手 ---------- */
