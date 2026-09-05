@@ -2,12 +2,13 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  openDb, closeDb,
+  openDb, closeDb, getDb,
   upsertJob, jobExists, getPendingDetailJobs, listJobs, countJobs, getJob,
   upsertCandidate, listCandidates,
   insertApplied, updateApplied, isApplied, listApplied, countAppliedToday,
   upsertHrStat, getHrStat,
   setMeta, getMeta,
+  setLlmCache, getLlmCache, clearLlmCache, markCandidatesStale, markCandidatesClosed,
 } from '../storage.mjs';
 
 beforeEach(() => {
@@ -102,4 +103,50 @@ test('meta: 键值存储', () => {
   setMeta('last_collect_at', '2026-08-16 12:00:00');
   assert.equal(getMeta('last_collect_at'), '2026-08-16 12:00:00');
   assert.equal(getMeta('nope'), null);
+});
+
+test('llm_cache: 写入/读取/清空,与候选行解耦', () => {
+  upsertJob({ job_id: 'j1', title: '岗位A', company: 'A公司', job_link: '/x.html' });
+  upsertCandidate({ job_id: 'j1', match_score: 90, active_score: 80, total_score: 86, score_method: 'hybrid', score_detail: '{"similarity":{"score":90},"llm":{"score":86}}' });
+  setLlmCache('j1', { score: 86 });
+  assert.deepEqual(getLlmCache('j1'), { score: 86 });
+  // 清缓存不清候选行:清完缓存后清单仍保留该岗位
+  const cleared = clearLlmCache();
+  assert.equal(cleared, 1);
+  assert.equal(getLlmCache('j1'), null);
+  const top = listCandidates({ minScore: 0 });
+  assert.equal(top.length, 1, '清 LLM 缓存不应删掉候选行');
+  assert.equal(top[0].job_id, 'j1');
+});
+
+test('markCandidatesStale: 简历变更后保留候选行并标记待重评', () => {
+  upsertJob({ job_id: 'j1', title: '岗位A', company: 'A公司', job_link: '/x.html' });
+  upsertJob({ job_id: 'j2', title: '岗位B', company: 'B公司', job_link: '/x.html' });
+  upsertCandidate({ job_id: 'j1', match_score: 90, active_score: 80, total_score: 86, score_method: 'hybrid', score_detail: '{"similarity":{"score":90},"llm":{"score":86}}' });
+  upsertCandidate({ job_id: 'j2', match_score: 40, active_score: 30, total_score: 37, score_method: 'similarity', score_detail: '{"similarity":{"score":37}}' });
+  setLlmCache('j1', { score: 86 });
+  markCandidatesStale();
+  // 候选行不删(清单仍在)
+  assert.equal(listCandidates({ minScore: 0 }).length, 2, '标记 stale 不应删除候选行');
+  // 仅 hybrid 的标记 stale=1,similarity 不受影响
+  assert.equal(getDb().prepare('SELECT stale FROM candidates WHERE job_id=?').get('j1').stale, 1);
+  assert.notEqual(getDb().prepare('SELECT stale FROM candidates WHERE job_id=?').get('j2').stale, 1);
+  // LLM 缓存被清空(简历已变,旧缓存失效)
+  assert.equal(getLlmCache('j1'), null);
+});
+
+test('closed: 投递发现职位已关闭 -> 标记并从候选清单剔除', () => {
+  upsertJob({ job_id: 'j1', title: '岗位A', company: 'A公司', job_link: '/x.html' });
+  upsertJob({ job_id: 'j2', title: '岗位B', company: 'B公司', job_link: '/x.html' });
+  upsertCandidate({ job_id: 'j1', match_score: 90, active_score: 80, total_score: 86, score_method: 'hybrid' });
+  upsertCandidate({ job_id: 'j2', match_score: 80, active_score: 70, total_score: 78, score_method: 'similarity' });
+  assert.equal(listCandidates({ minScore: 0 }).length, 2);
+  markCandidatesClosed('j1');
+  const top = listCandidates({ minScore: 0 });
+  assert.equal(top.length, 1, '标记已关闭后应剔除该候选');
+  assert.equal(top[0].job_id, 'j2');
+  // 未关闭的仍保留;已关闭的即使重评也不复活
+  upsertCandidate({ job_id: 'j1', match_score: 95, active_score: 85, total_score: 92, score_method: 'hybrid' });
+  assert.equal(listCandidates({ minScore: 0 }).length, 1, '重评不应让已关闭岗位复活');
+  assert.equal(getDb().prepare('SELECT closed FROM candidates WHERE job_id=?').get('j1').closed, 1);
 });

@@ -37,7 +37,7 @@ const DB_PATH = resolve(__dirname, loadConfig().db_path || 'data/apply.db');
 openDb(DB_PATH); // 启动即钉住数据库路径,避免 meta 读写分叉
 
 // ---------- 轻量 DB 读取(storage 单例会与子进程并发写,WAL 模式支持) ----------
-import { openDb, closeDb, getDb, listAiSessions, countAiSessions, countAppliedToday, getMeta, setMeta } from './storage.mjs';
+import { openDb, closeDb, getDb, listAiSessions, countAiSessions, countAppliedToday, getMeta, setMeta, markCandidatesStale } from './storage.mjs';
 import { briefReason } from './scorer.mjs';
 
 // ---------- 任务运行器(单槽位 + 日志环形缓冲 + 文件持久化) ----------
@@ -70,7 +70,7 @@ function logLine(line) {
   persistLog(PANEL_LOG, entry);
 }
 
-function runTask(cmd, args = []) {
+function runTask(cmd, args = [], onExit) {
   if (running) return { ok: false, error: `已有任务运行中: ${running.label}` };
   const label = `dispatcher ${cmd}${args.length ? ' ' + args.join(' ') : ''}`;
   logLine(`>>> 开始: ${label}`);
@@ -84,6 +84,7 @@ function runTask(cmd, args = []) {
   child.on('exit', (code) => {
     logLine(`>>> 结束: ${label}(退出码 ${code})`);
     running = null;
+    if (onExit) onExit(code);
   });
   // 最长运行看护:超过 60 分钟强制 kill,防止渲染进程卡死导致单槽位永久锁死调度链
   const watchdog = setTimeout(() => {
@@ -94,6 +95,28 @@ function runTask(cmd, args = []) {
   }, 60 * 60 * 1000);
   child.on('exit', () => clearTimeout(watchdog));
   return { ok: true, child };
+}
+
+// ---------- 急投(突破每日上限,遇验证码/风控暂停等人工,面板按钮接力续投) ----------
+// startRush:spawn dispatcher apply --rush;退出码 2 = 遇验证码暂停(记录暂停态,人工处理后续投)
+function startRush(min) {
+  if (running) return { ok: false, error: `已有任务运行中: ${running.label}` };
+  const args = ['--rush'];
+  if (min) args.push('--min', String(min));
+  const r = runTask('apply', args, (code) => {
+    if (code === 2) {
+      rushPaused = true; setMeta('rush_paused', '1');
+      logLine(`[急投] 遇验证码已暂停:请到浏览器处理验证码,处理完在面板点「我已处理,继续」续投。`);
+    } else if (code === 0) {
+      rushPaused = false; setMeta('rush_paused', '0');
+      logLine(`[急投] 本轮结束:≥${min || 70} 积存已投完或无可投。`);
+    } else {
+      rushPaused = false; setMeta('rush_paused', '0');
+      logLine(`[急投] 异常结束(退出码 ${code}),未标记暂停。`);
+    }
+  });
+  if (r.ok) { rushPaused = false; setMeta('rush_paused', '0'); logLine(`[急投] 开始:突破每日上限,投≥${min || 70},遇风控暂停等人工。`); }
+  return r;
 }
 
 // ---------- 定时调度器(自动采集 + 评分 + 可选自动投递) ----------
@@ -115,6 +138,10 @@ let lastCollectAt = (() => {
 })();
 let autoApplyEnabled = metaOn('autoapply_enabled', _schedCfg.auto_apply?.enabled);
 const autoApplyMin = _schedCfg.auto_apply?.min_score || 70;
+// 每轮调度最多投的个数(把每日额度分散到一天,而非一轮打光)
+const autoApplyPerRun = Number(_schedCfg.auto_apply?.per_run) || 5;
+// 急投是否正处于"遇验证码暂停,等待人工续投"状态(meta 持久化,跨重启可辨)
+let rushPaused = metaOn('rush_paused', false);
 
 function chatLockReason() {
   if (agentChild) return 'AI 助手运行中(聊天页由 AI 托管)';
@@ -154,8 +181,8 @@ function checkSchedule() {
             if (!schedEnabled || running) return;
             if (code2 !== 0) { logLine(`[调度] 评分失败(退出码 ${code2}),中止本轮。`); return; }
             if (!autoApplyEnabled) return;
-            logLine(`[调度] 自动投递全部 ≥${autoApplyMin} 分候选…`);
-            runTask('apply', ['--min', String(autoApplyMin)]);
+            logLine(`[调度] 自动投递 ≥${autoApplyMin} 分,本轮最多 ${autoApplyPerRun} 个(每日额度分散到一天)…`);
+            runTask('apply', ['--min', String(autoApplyMin), '--per-run', String(autoApplyPerRun)]);
           });
         }
       });
@@ -274,10 +301,11 @@ function listCandidatesApi(min) {
   openDb(DB_PATH);
   const d = getDb();
   const rows = d.prepare(`
-    SELECT j.*, c.match_score, c.active_score, c.total_score, c.score_method, c.score_detail
+    SELECT j.*, c.match_score, c.active_score, c.total_score, c.score_method, c.score_detail, c.stale,
+           a.status AS applied_status, a.created_at AS applied_created_at
     FROM candidates c JOIN jobs j ON j.job_id = c.job_id
     LEFT JOIN applied a ON a.job_id = j.job_id
-    WHERE (a.job_id IS NULL OR (a.status='pending' AND a.created_at <= datetime('now','localtime','-10 minutes'))) AND c.total_score >= ?
+    WHERE (a.job_id IS NULL OR (a.status='pending' AND a.created_at <= datetime('now','localtime','-10 minutes'))) AND (c.closed IS NULL OR c.closed=0) AND c.total_score >= ?
     ORDER BY c.total_score DESC
     LIMIT 100
   `).all(min);
@@ -575,6 +603,7 @@ const server = createServer(async (req, res) => {
           chatLocked: chatLockReason(),
           schedulerEnabled: schedEnabled, nextCollectInMin: nextCollectInMin(),
           autoApplyEnabled, autoApplyMin,
+          rushPaused,
           dailyLimit: _schedCfg.daily_limit ?? 50,
           lastCollectAt: getMeta('last_collect_at') ? new Date(Number(getMeta('last_collect_at'))).toLocaleString('zh-CN') : null,
         });
@@ -590,6 +619,8 @@ const server = createServer(async (req, res) => {
         const items = rows.slice(offset, offset + per).map((r, i) => {
           const detail = JSON.parse(r.score_detail || '{}');
           const reason = briefReason({ job: r, similarity: detail.similarity, llm: detail.llm, mDetail: detail.match || {}, aDetail: detail.active || {} });
+          // 候选清单投递侧状态:new=未投 / retry=过期pending占位可重试 / stale=简历变更待重评
+          const state = r.applied_status === 'pending' ? 'retry' : (r.stale ? 'stale' : 'new');
           return {
             id: offset + i, // 全局序号:与 dispatcher apply --ids 对应,跨页一致
             job_id: r.job_id, title: r.title, salary: r.salary,
@@ -597,7 +628,7 @@ const server = createServer(async (req, res) => {
             total: r.total_score, match: r.match_score, active: r.active_score,
             boss_activity: r.boss_activity, reason, job_link: r.job_link,
             scoreMethod: r.score_method, similarity: detail.similarity?.score ?? null, llm: detail.llm || null,
-            jd: cleanJd(r.jd),
+            stale: r.stale, state, jd: cleanJd(r.jd),
           };
         });
         json(res, 200, { total, page, per, items });
@@ -741,10 +772,11 @@ const server = createServer(async (req, res) => {
           if (body[k] !== undefined) profile[k] = String(body[k] ?? '').trim();
         }
         writeFileSync(p, JSON.stringify(profile, null, 2), 'utf8');
-        // 简历变更后,旧 LLM 缓存评分(基于旧简历)失效:清掉,重评分基于新简历
+        // 简历变更后,旧 LLM 缓存评分(基于旧简历)失效:标记 hybrid 候选 stale 待重评并清 LLM 缓存。
+        // 方案①:清缓存不删候选行——候选保留在清单,下次评分按新简历重算,避免候选消失。
         try {
-          const cleared = getDb().prepare("DELETE FROM candidates WHERE score_method='hybrid'").run().changes;
-          logLine(`[简历] 简历文本已更新,清除 ${cleared} 条 LLM 缓存评分,需重新评分生效`);
+          const marked = markCandidatesStale();
+          logLine(`[简历] 简历已更新,标记 ${marked} 条候选待重评,LLM 缓存已清(候选行保留),下次评分生效`);
         } catch {}
         json(res, 200, { ok: true, chars: profile.resume_text.length });
       } catch (e) { json(res, 500, { error: e.message }); }
@@ -766,6 +798,15 @@ const server = createServer(async (req, res) => {
       setMeta('autoapply_enabled', autoApplyEnabled ? '1' : '0'); // 持久化
       logLine(`[调度] 自动投递${autoApplyEnabled ? `已开启(≥${autoApplyMin}分,受每日上限${_schedCfg.daily_limit || 20}约束)` : '已关闭'}`);
       json(res, 200, { enabled: autoApplyEnabled, minScore: autoApplyMin });
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/rush') {
+      const body = await readBody(req);
+      const min = body.min != null ? Number(body.min) : undefined;
+      const r = startRush(min);
+      if (!r.ok) logLine(`[面板] 急投启动失败: ${r.error || ''}`);
+      json(res, r.ok ? 200 : 409, r);
       return;
     }
 

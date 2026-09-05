@@ -11,7 +11,7 @@
 // 风控:每日上限 daily_limit、随机间隔 min/max_interval_sec、验证码即暂停
 import { sleep, tidyTabs, openPage, CDP, detectCaptcha } from './cdp.mjs';
 import { loadConfig } from './config.mjs';
-import { openDb, closeDb, listCandidates, listApplied, countAppliedToday, insertApplied, updateApplied, getApplied } from './storage.mjs';
+import { openDb, closeDb, listCandidates, listApplied, countAppliedToday, insertApplied, updateApplied, getApplied, markCandidatesClosed } from './storage.mjs';
 import { clickChatButton, probeChatButton } from './jobs.mjs';
 import { sendMessage, canSendResume, sendResumeRequest, currentChatInfo, selectChat } from './chat.mjs';
 import { briefReason } from './scorer.mjs';
@@ -49,7 +49,12 @@ async function applyViaDetailPage(jobsCdp, c, cfg, { resume = false, dryRun = fa
     if (st.found) break;
     await sleep(800);
   }
-  if (!st || !st.found) return { ok: false, status: 'pending', detail: '详情页未找到「立即沟通/继续沟通」按钮' };
+  if (!st || !st.found) {
+    // 区分「职位已关闭」(BOSS 关岗后详情页无沟通按钮)→ 标记后跳过,不对空岗空转
+    const closed = await jobsCdp.evaluate(`document.body.innerText.includes('职位已关闭')`);
+    if (closed) return { ok: false, status: 'closed', closed: true, detail: '职位已关闭,跳过' };
+    return { ok: false, status: 'pending', detail: '详情页未找到「立即沟通/继续沟通」按钮' };
+  }
 
   // 已沟通 / 继续沟通:已投过 → 记录后跳过(不占用今日打招呼上限)
   if (st.done || st.button === '继续沟通') {
@@ -145,13 +150,16 @@ async function cmdApply(cfg) {
   const minRaw = argAfter('--min');
   const resume = process.argv.includes('--resume');
   const dryRun = process.argv.includes('--dry-run');
+  const perRunRaw = argAfter('--per-run'); // 单轮上限:>0 则本轮最多投 N 个(配合调度频率把每日额度分散到一天)
+  const perRun = perRunRaw !== undefined ? Math.max(1, Number(perRunRaw)) : Infinity;
+  const rush = process.argv.includes('--rush'); // 急投:突破每日上限,遇验证码/风控暂停等人工(面板按钮接力)
 
   // 选择模式:--min 自动投递全部≥分;--ids 指定序号;--top 前N名
   let selected;
-  if (minRaw !== undefined) {
-    const minScore = Number(minRaw);
+  if (minRaw !== undefined || rush) {
+    const minScore = rush && minRaw === undefined ? 70 : Number(minRaw);
     const rows = listCandidates({ minScore, excludeApplied: true, limit: 100 });
-    console.log(`自动投递:全部 ≥${minScore} 分候选,共 ${rows.length} 条`);
+    console.log(`${rush ? '急投' : '自动投递'}:全部 ≥${minScore} 分候选,共 ${rows.length} 条`);
     selected = rows;
   } else {
     const threshold = argAfter('--threshold') !== undefined ? Number(argAfter('--threshold')) : cfg.score_threshold;
@@ -171,10 +179,10 @@ async function cmdApply(cfg) {
   }
   if (!selected.length) { console.log('没有可投递的岗位'); return; }
 
-  // 每日上限检查
+  // 每日上限检查(急投突破上限,跳过;纯粹消耗已有积存)
   const today = countAppliedToday();
   const remaining = cfg.daily_limit - today;
-  if (remaining <= 0) {
+  if (!rush && remaining <= 0) {
     console.log(`今日打招呼已达上限(${cfg.daily_limit}),停止投递。明天再试。`);
     return;
   }
@@ -185,12 +193,18 @@ async function cmdApply(cfg) {
   let skipped = 0;
   try {
     for (const [i, c] of selected.entries()) {
-      if (done >= remaining) {
+      if (!rush && done >= remaining) {
         console.log(`\n已达今日上限(${cfg.daily_limit}),停止。`);
         break;
       }
+      if (done >= perRun) {
+        console.log(`\n已达单轮上限(${perRun}),本轮停止,余下由下轮调度分散投。`);
+        break;
+      }
       if (i > 0) {
-        const wait = cfg.min_interval_sec + Math.random() * (cfg.max_interval_sec - cfg.min_interval_sec);
+        // 急投用独立短间隔(rush),普通投递用 min/max_interval_sec(防风控长间隔)
+        const intr = rush ? cfg.rush : { min_interval_sec: cfg.min_interval_sec, max_interval_sec: cfg.max_interval_sec };
+        const wait = intr.min_interval_sec + Math.random() * (intr.max_interval_sec - intr.min_interval_sec);
         console.log(`\n等待 ${Math.round(wait)}s 再投下一个…`);
         await sleep(wait * 1000);
       }
@@ -214,6 +228,12 @@ async function cmdApply(cfg) {
       if (r.ok) done++;
       else {
         skipped++;
+        // 职位已关闭:标记并从候选剔除,避免反复投空岗空转
+        if (r.closed) {
+          markCandidatesClosed(c.job_id);
+          console.log(`[${c.title}] 职位已关闭,已从候选清单剔除。`);
+          continue;
+        }
         // 阻断性弹窗:登录过期 / 简历未完善 → 停止整批(避免反复无意义重试)
         if (r.blocked === 'login') {
           console.log(`检测到登录弹窗,会话可能已过期。请手动重新登录后重试。`);
@@ -224,7 +244,12 @@ async function cmdApply(cfg) {
           break;
         }
         if (r.steps?.captcha) {
-          console.log(`检测到验证码,暂停后续投递。请在浏览器中手动处理。`);
+          if (rush) {
+            console.log(`检测到验证码,急投暂停。请到浏览器手动处理验证码,处理完回面板点「我已处理,继续」。`);
+            process.exitCode = 2; // 通知 server:遇验证码暂停,等待人工接管续投
+          } else {
+            console.log(`检测到验证码,暂停后续投递。请在浏览器中手动处理。`);
+          }
           break;
         }
         if (!/已沟通过/.test(r.detail)) console.log(`投递未完成: ${r.detail}`);

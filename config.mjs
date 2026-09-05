@@ -45,6 +45,11 @@ const DEFAULTS = {
   auto_apply: {
     enabled: false,          // 评分≥min_score 自动投递(真实打招呼,默认关)
     min_score: 70,           // 自动投递分数阈值
+    per_run: 5,              // 每轮调度最多投几个(配合60min/轮,把每日额度分散到一天)
+  },
+  rush: {
+    min_interval_sec: 15,    // 急投岗位间最短间隔(比普通投递短:急投接受高风控,追求快速清积存)
+    max_interval_sec: 30,    // 急投岗位间最长间隔
   },
   score_blend: {
     similarity: 0.4,         // 相似度算法权重
@@ -136,14 +141,21 @@ export function validateConfig(raw = {}) {
   cfg.auto_apply = {
     enabled: bool(raw.auto_apply?.enabled, DEFAULTS.auto_apply.enabled),
     min_score: num(raw.auto_apply?.min_score, DEFAULTS.auto_apply.min_score, 0, 100),
+    per_run: num(raw.auto_apply?.per_run, DEFAULTS.auto_apply.per_run, 1, 200),
   };
+  // 急投独立间隔(与普通投递 min/max_interval_sec 分开:急投更短更快,遇风控才停)
+  cfg.rush = {
+    min_interval_sec: num(raw.rush?.min_interval_sec, DEFAULTS.rush.min_interval_sec, 1, 600),
+    max_interval_sec: num(raw.rush?.max_interval_sec, DEFAULTS.rush.max_interval_sec, 1, 600),
+  };
+  if (cfg.rush.max_interval_sec < cfg.rush.min_interval_sec) cfg.rush.max_interval_sec = cfg.rush.min_interval_sec;
   cfg.score_blend = {};
   [cfg.score_blend.similarity, cfg.score_blend.llm] = normWeights(
     num(raw.score_blend?.similarity, 0.4, 0, 1), num(raw.score_blend?.llm, 0.6, 0, 1), 0.4, 0.6
   );
 
   // 未知顶层 key 提示拼写错误
-  const known = ['search_keywords', 'pages_per_keyword', 'city_code', 'daily_limit', 'score_threshold', 'min_interval_sec', 'max_interval_sec', 'weight_match', 'weight_active', 'hard_exclude', 'pause_on_captcha', 'detail_fetch_interval_sec', 'greeting_message', 'db_path', 'llm', 'agent', 'scheduler', 'auto_apply', 'score_blend'];
+  const known = ['search_keywords', 'pages_per_keyword', 'city_code', 'daily_limit', 'score_threshold', 'min_interval_sec', 'max_interval_sec', 'weight_match', 'weight_active', 'hard_exclude', 'pause_on_captcha', 'detail_fetch_interval_sec', 'greeting_message', 'db_path', 'llm', 'agent', 'scheduler', 'auto_apply', 'rush', 'score_blend'];
   for (const k of Object.keys(raw)) if (!known.includes(k)) warnings.push(`未知配置项「${k}」(检查拼写)`);
 
   if (warnings.length) console.warn(`[config] ${warnings.join('; ')}`);

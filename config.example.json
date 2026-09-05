@@ -49,7 +49,12 @@
   },
   "auto_apply": {
     "enabled": false,
-    "min_score": 70
+    "min_score": 70,
+    "per_run": 5
+  },
+  "rush": {
+    "min_interval_sec": 15,
+    "max_interval_sec": 30
   },
   "score_blend": {
     "similarity": 0.4,

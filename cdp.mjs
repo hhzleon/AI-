@@ -51,9 +51,16 @@ export async function tidyTabs({ maxJobs = 1, maxChat = 2 } = {}) {
   } catch { return 0; }
 }
 
-// 检测当前页面是否出现验证码/滑块(防风控)。返回命中的选择器或 null。
+// 检测当前页面是否出现验证码/风控。返回命中的标识(选择器/URL 特征)或 null。
+// 注意:除对话框/滑块外,还要识别 BOSS 的「整页跳转」风控——把页面重定向到
+//   /web/passport/zp/verify.html?code=36 (人机验证页,通常无明显 captcha 选择器)。
 export async function detectCaptcha(cdp) {
   return cdp.evaluate(`(() => {
+    // 1) 整页跳转风控:URL 被重定向到 verify 页(密码/人机验证),code=36 常见
+    const href = location.href || '';
+    if (/\\/passport\\/zp\\/verify/i.test(href)) return 'verify-redirect';
+    if (/[?&]code=3[0-9]/.test(href)) return 'risk-code';
+    // 2) 对话框/滑块验证码
     const selectors = [
       '.captcha-dialog', '.captcha-panel', '#captcha-dialog',
       '.yidun_panel', '.yidun-panel', '.yidun', '.tc-action',

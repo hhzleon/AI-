@@ -61,7 +61,16 @@ function initTables() {
       total_score  REAL,
       score_method TEXT DEFAULT 'rule',
       score_detail TEXT,
-      scored_at    TEXT DEFAULT (datetime('now','localtime'))
+      scored_at    TEXT DEFAULT (datetime('now','localtime')),
+      stale        INTEGER DEFAULT 0,  -- 简历变更后标记待重评(方案①:清缓存不删候选行)
+      closed       INTEGER DEFAULT 0   -- 投递发现「职位已关闭」,从候选清单剔除(不空转)
+    );
+
+    -- LLM 评分缓存(独立于 candidates:与候选行解耦,清缓存/标 stale 均不动候选数据)
+    CREATE TABLE IF NOT EXISTS llm_cache (
+      job_id     TEXT PRIMARY KEY,
+      data       TEXT,                 -- JSON:{score, summary, dimensions, strengths, gaps}
+      updated_at TEXT DEFAULT (datetime('now','localtime'))
     );
 
     CREATE TABLE IF NOT EXISTS applied (
@@ -122,6 +131,9 @@ function initTables() {
     db.exec('ALTER TABLE applied ADD COLUMN created_at TEXT');
     db.exec("UPDATE applied SET created_at = COALESCE(greeted_at, datetime('now','localtime')) WHERE created_at IS NULL");
   } catch {}
+  // candidates.stale:旧库补列(方案①),缺失时加,已有则跳过
+  try { db.exec('ALTER TABLE candidates ADD COLUMN stale INTEGER DEFAULT 0'); } catch {}
+  try { db.exec('ALTER TABLE candidates ADD COLUMN closed INTEGER DEFAULT 0'); } catch {}
 }
 
 // ---------- jobs ----------
@@ -200,12 +212,12 @@ export function countJobs() {
 // ---------- candidates ----------
 export function upsertCandidate(c) {
   getDb().prepare(`
-    INSERT INTO candidates (job_id, match_score, active_score, total_score, score_method, score_detail, scored_at)
-    VALUES (?, ?, ?, ?, ?, ?, datetime('now','localtime'))
+    INSERT INTO candidates (job_id, match_score, active_score, total_score, score_method, score_detail, scored_at, stale)
+    VALUES (?, ?, ?, ?, ?, ?, datetime('now','localtime'), 0)
     ON CONFLICT(job_id) DO UPDATE SET
       match_score=excluded.match_score, active_score=excluded.active_score,
       total_score=excluded.total_score, score_method=excluded.score_method,
-      score_detail=excluded.score_detail, scored_at=excluded.scored_at
+      score_detail=excluded.score_detail, scored_at=excluded.scored_at, stale=0
   `).run(c.job_id, c.match_score, c.active_score, c.total_score, c.score_method, c.score_detail || null);
 }
 
@@ -217,9 +229,9 @@ export function listCandidates({ minScore = 0, excludeApplied = true, limit = 10
     ? `LEFT JOIN applied a ON a.job_id = j.job_id WHERE (a.job_id IS NULL OR (a.status='pending' AND a.created_at <= datetime('now','localtime','-10 minutes')))`
     : 'WHERE 1=1';
   return d.prepare(`
-    SELECT j.*, c.match_score, c.active_score, c.total_score, c.score_method, c.score_detail
+    SELECT j.*, c.match_score, c.active_score, c.total_score, c.score_method, c.score_detail, c.stale
     FROM candidates c JOIN jobs j ON j.job_id = c.job_id
-    ${appliedJoin} AND c.total_score >= ?
+    ${appliedJoin} AND (c.closed IS NULL OR c.closed=0) AND c.total_score >= ?
     ORDER BY c.total_score DESC
     LIMIT ?
   `).all(minScore, limit);
@@ -372,4 +384,40 @@ export function listAiSessions({ status = null, limit = 200, offset = 0 } = {}) 
 
 export function countAiSessions() {
   return getDb().prepare('SELECT COUNT(*) c FROM ai_sessions').get().c;
+}
+
+// ---------- llm_cache(LLM 评分缓存 — 方案①:与候选行解耦) ----------
+// 简历变更时清缓存/标记 stale 都只动独立的 llm_cache 与 candidates.stale,
+// 不删除候选行,避免候选从清单消失直到重评。
+export function setLlmCache(jobId, value) {
+  getDb().prepare(`
+    INSERT INTO llm_cache (job_id, data, updated_at) VALUES (?, ?, datetime('now','localtime'))
+    ON CONFLICT(job_id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at
+  `).run(jobId, JSON.stringify(value));
+}
+
+export function getLlmCache(jobId) {
+  const row = getDb().prepare('SELECT data FROM llm_cache WHERE job_id=?').get(jobId);
+  if (!row?.data) return null;
+  try { return JSON.parse(row.data); } catch { return null; }
+}
+
+// 清空 LLM 缓存,返回清除条数(候选行全部保留)
+export function clearLlmCache() {
+  return getDb().prepare('DELETE FROM llm_cache').run().changes;
+}
+
+// 简历变更后:仅依赖 LLM 的 hybrid 候选标记 stale=1 待重评(纯相似度候选不受影响),
+// 同时清空 LLM 缓存(旧缓存基于旧简历失效)——但保留全部候选行。返回标记条数。
+export function markCandidatesStale() {
+  const d = getDb();
+  const n = d.prepare("UPDATE candidates SET stale=1 WHERE score_method='hybrid'").run().changes;
+  clearLlmCache();
+  return n;
+}
+
+// 投递发现「职位已关闭」:标记该候选 closed=1,从候选清单剔除(不再对已关闭岗位空转)。
+// 保留行与记录(不删),且重评分/重抓不会复活(upsertCandidate 不重置 closed)。
+export function markCandidatesClosed(jobId) {
+  return getDb().prepare('UPDATE candidates SET closed=1 WHERE job_id=?').run(jobId).changes;
 }

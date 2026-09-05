@@ -12,7 +12,7 @@
 //   active_score= 新鲜度40%(publish_time 或 boss_activity)+ 急聘20% + 历史回复速度40%,未知信号自动归一
 //   total = match*W_MATCH + active*W_ACTIVE
 import { loadConfig, loadResumeProfile } from './config.mjs';
-import { openDb, closeDb, listJobs, getJob, upsertCandidate, getHrStat, getDb } from './storage.mjs';
+import { openDb, closeDb, listJobs, getJob, upsertCandidate, getHrStat, setLlmCache, getLlmCache } from './storage.mjs';
 
 // ---------- 基础解析 ----------
 // 从 tags(数组或字符串)解析年限要求:{ min, max } 或 null
@@ -365,9 +365,12 @@ export async function runScoring(opt = {}) {
     // AI 辅助:有完整 JD 的岗位做 LLM 详细对比(结果缓存,新岗位才调用)
     const llmEligible = !!(job.jd && job.jd.length > 50);
     if (llmOn && llmEligible && Date.now() < llmDeadline) {
-      const cached = getCachedLlm(job.job_id);
+      const cached = getLlmCache(job.job_id);
       if (cached) { llm = cached; llmCacheHits++; }
-      else llm = await llmScore(job, profile, cfg);
+      else {
+        llm = await llmScore(job, profile, cfg);
+        if (llm) setLlmCache(job.job_id, llm); // 方案①:LLM 结果写独立缓存,与候选行解耦
+      }
       if (llm) { match = Math.round(sim.score * wSim + llm.score * wLlm); hybridCount++; } // 统一融合
       else if (job.jd) { llmTimedOut++; llmFailedIds.push(job.job_id); }
     }
@@ -418,17 +421,6 @@ function parseArgs() {
     top: get('--top') !== undefined ? Number(get('--top')) : Infinity,
     llm: args.includes('--llm'),
   };
-}
-
-function getCachedLlm(jobId) {
-  try {
-    const row = getDb().prepare('SELECT score_detail FROM candidates WHERE job_id=?').get(jobId);
-    if (row?.score_detail) {
-      const d = JSON.parse(row.score_detail);
-      if (d?.llm) return d.llm;
-    }
-  } catch {}
-  return null;
 }
 
 // 一句话可解释理由(供 dispatcher list / 面板复用)

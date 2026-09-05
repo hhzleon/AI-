@@ -281,7 +281,7 @@
         <span style="font-size:12px;color:var(--muted);align-self:center">粘贴你的完整简历文本 → 保存 → 重新评分,LLM 就按这份简历对比岗位 JD</span>
       </div>
     </div>
-    <div class="banner">💡 保存后需在「操作与日志」重新评分,新的 LLM 简历对比才会生效。已评过的岗位结果缓存,不会重复调用。</div>
+    <div class="banner">💡 保存后需在「操作与日志」重新评分,新的 LLM 简历对比才会生效。简历变更后,已评候选会保留并标记「待重评」,下次评分按新简历重算(不再从清单里删掉);未变更的岗位走缓存,不会重复调用 LLM。</div>
     <textarea id="resumeText" style="width:100%;height:420px;padding:12px;border:1px solid var(--line);border-radius:10px;font-family:ui-monospace,Consolas,monospace;font-size:13px;line-height:1.6" placeholder="在此粘贴你的完整简历…"></textarea>
   </section>
 
@@ -314,6 +314,8 @@
       <button class="ghost" id="schedToggle" onclick="toggleScheduler()">定时自动采集:加载中…</button>
       <button class="ghost" id="aaToggle" onclick="toggleAutoApply()">自动投递≥70:加载中…</button>
       <button class="ghost" onclick="runTask('apply', ['--min', (statsCache?.autoApplyMin || 70)], '立即投递全部≥分候选…')">立即投递≥70</button>
+      <button class="ghost" id="rushBtn" onclick="rushNow()" style="border-color:#dc2626;color:#dc2626">🚀 急投≥70</button>
+      <span style="font-size:12px;color:#dc2626;align-self:center" id="rushHint"></span>
       <button class="danger" onclick="clearLog()">清空日志</button>
       <span style="font-size:12px;color:var(--muted);align-self:center" id="logHint"></span>
       <span style="font-size:12px;color:var(--muted);align-self:center" id="schedNext"></span>
@@ -580,6 +582,11 @@ async function loadStats() {
     if ($('#aaToggle')) {
       $('#aaToggle').textContent = '自动投递≥' + (s.autoApplyMin || 70) + ':' + (s.autoApplyEnabled ? '开' : '关');
     }
+    // 急投:暂禁用(优化中)——按钮常显禁用,点击弹窗提示
+    if ($('#rushBtn')) {
+      $('#rushBtn').textContent = '🚀 急投(优化中,禁用)';
+      if ($('#rushHint')) $('#rushHint').textContent = '';
+    }
     return s;
   } catch (e) { console.error(e); }
 }
@@ -614,7 +621,7 @@ async function loadCandidates() {
     return `<tr>
       <td><input type="checkbox" class="sel" value="${c.id}" ${selected.has(c.id) ? 'checked' : ''} onchange="toggleSel(this, ${c.id})"></td>
       <td><div class="score ${scl}">${sc}</div><div class="multi">匹配${c.match} · 活跃${c.active}</div></td>
-      <td><b>${esc(c.title)}</b><div class="reason">${esc(c.salary || '-')}</div></td>
+      <td><b>${esc(c.title)}</b>${applyStateBadge(c.state)}<div class="reason">${esc(c.salary || '-')}</div></td>
       <td><div>${esc(c.company)}</div><div class="reason">${esc(c.location || '-')}</div></td>
       <td>${tags || '-'}</td>
       <td>${hrBadge}</td>
@@ -634,6 +641,12 @@ function toggleAll() { const chk = $('#selAll').checked; selected.clear(); if (c
 function toggleSel(el, id) { if (el.checked) selected.add(id); else selected.delete(id); $('#selCount').textContent = selected.size; }
 
 /* ---------- 投递记录 / HR ---------- */
+// 候选清单的投递侧状态徽标:new=未投 / retry=过期pending占位可重试 / stale=简历变更待重评
+function applyStateBadge(s) {
+  const m = { new: ['gry', '未投'], retry: ['amb', '待重试'], stale: ['amb', '待重评'] };
+  const [c, l] = m[s] || ['gry', '未投'];
+  return `<span class="badge ${c}" style="margin-left:6px">${l}</span>`;
+}
 function statusBadge(st) {
   const map = { pending: ['gry', '待处理'], greeted: ['blu', '已打招呼'], msg_sent: ['amb', '已发消息'], replied: ['grn', '已回复'], resume_sent: ['amb', '已发简历'], rejected: ['red', '被拒'] };
   const [c, l] = map[st] || ['gry', st];
@@ -957,6 +970,10 @@ async function agentStop() {
   const r = await (await fetch('/api/agent/stop', { method: 'POST' })).json();
   if (!r.ok) { alert(r.error); return; }
   await loadAiStatus();
+}
+// 急投:暂禁用(优化中)——点击仅弹窗提示,不启动实际急投
+async function rushNow() {
+  alert('急投还在优化中,先禁用。');
 }
 async function toggleScheduler() {
   const cur = $('#schedToggle').textContent.includes('开');
